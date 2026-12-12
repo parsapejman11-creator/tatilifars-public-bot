@@ -7,6 +7,7 @@ const CITIES = [
 ];
 
 const KV_KEY = "fars_cities_status";
+const USERS_KEY = "fars_bot_users";
 const DEFAULT_STATUS = "✅ بر اساس آخرین اطلاعات، مدارس این شهرستان دایر و بر روال عادی است.";
 
 function normalize(str) {
@@ -47,6 +48,21 @@ async function saveStatuses(env, data) {
   await env.BOT_KV.put(KV_KEY, JSON.stringify(data));
 }
 
+async function getUsers(env) {
+  if (!env.BOT_KV) return [];
+  const raw = await env.BOT_KV.get(USERS_KEY);
+  return raw ? JSON.parse(raw) : [];
+}
+
+async function registerUser(env, chatId) {
+  if (!env.BOT_KV) return;
+  const users = await getUsers(env);
+  if (!users.includes(chatId)) {
+    users.push(chatId);
+    await env.BOT_KV.put(USERS_KEY, JSON.stringify(users));
+  }
+}
+
 async function tg(env, method, body) {
   return fetch(`https://api.telegram.org/bot${env.PUBLIC_BOT_TOKEN}/${method}`, {
     method: "POST",
@@ -75,6 +91,8 @@ export default {
         chatId = cb.message.chat.id;
         const data = cb.data || "";
 
+        await registerUser(env, chatId);
+
         if (data.startsWith("city:")) {
           const city = data.slice(5);
           const statuses = await getStatuses(env);
@@ -96,16 +114,63 @@ export default {
       const text = msg.text.trim();
       const isAdmin = env.ADMIN_ID && userId === String(env.ADMIN_ID).trim();
 
+      await registerUser(env, chatId);
+
       if (isAdmin) {
         if (text === "/admin") {
           await tg(env, "sendMessage", {
             chat_id: chatId,
             text:
               "🛠 <b>دستورات مدیریت ربات:</b>\n\n" +
-              "• تغییر یک شهر:\n<code>/setcity شیراز مدارس تا ۳۰ آذر غیرحضوری است</code>\n\n" +
-              "• تغییر کل استان:\n<code>/setall مدارس کل استان تا ۳۰ آذر غیرحضوری است</code>\n\n" +
-              "• عادی کردن یک شهر:\n<code>/resetcity شیراز</code>\n\n" +
-              "• عادی کردن کل استان:\n<code>/resetcities</code>",
+              "📢 ارسال اطلاعیه همگانی:\n<code>/send متن اطلاعیه شما</code>\n\n" +
+              "👥 آمار کاربران ربات:\n<code>/users</code>\n\n" +
+              "🏙 تغییر یک شهر:\n<code>/setcity شیراز مدارس فردا غیرحضوری است</code>\n\n" +
+              "🗺 تغییر کل استان:\n<code>/setall مدارس کل استان تا ۳۰ آذر غیرحضوری است</code>\n\n" +
+              "♻️ عادی کردن یک شهر:\n<code>/resetcity شیراز</code>\n\n" +
+              "♻️ عادی کردن کل استان:\n<code>/resetcities</code>",
+            parse_mode: "HTML"
+          });
+          return new Response("OK");
+        }
+
+        if (text === "/users") {
+          const users = await getUsers(env);
+          await tg(env, "sendMessage", {
+            chat_id: chatId,
+            text: `👥 تعداد کل کاربران ثبت‌شده در ربات: <b>${users.length}</b> نفر`,
+            parse_mode: "HTML"
+          });
+          return new Response("OK");
+        }
+
+        if (text === "/send" || text.startsWith("/send ")) {
+          const notice = text.slice(5).trim();
+          if (!notice) {
+            await tg(env, "sendMessage", {
+              chat_id: chatId,
+              text: "❌ متن اطلاعیه رو بعد از دستور بنویس. مثال:\n<code>/send اطلاعیه فوری: مدارس فردا غیرحضوری است.</code>",
+              parse_mode: "HTML"
+            });
+            return new Response("OK");
+          }
+
+          const users = await getUsers(env);
+          let sent = 0;
+          let failed = 0;
+
+          for (const uid of users) {
+            const res = await tg(env, "sendMessage", {
+              chat_id: uid,
+              text: `📢 <b>اطلاعیه فوری:</b>\n\n${notice}\n\n🆔 @TatiliFars`,
+              parse_mode: "HTML"
+            });
+            if (res.ok) sent++;
+            else failed++;
+          }
+
+          await tg(env, "sendMessage", {
+            chat_id: chatId,
+            text: `✅ اطلاعیه ارسال شد.\n\n📬 موفق: <b>${sent}</b>\n❌ ناموفق (بلاک کرده): <b>${failed}</b>`,
             parse_mode: "HTML"
           });
           return new Response("OK");
