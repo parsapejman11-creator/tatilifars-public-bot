@@ -82,6 +82,13 @@ export default {
       return new Response("Bot is running!");
     }
 
+    if (env.WEBHOOK_SECRET) {
+      const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
+      if (secret !== env.WEBHOOK_SECRET) {
+        return new Response("Unauthorized", { status: 403 });
+      }
+    }
+
     let chatId = null;
     try {
       const update = await request.json();
