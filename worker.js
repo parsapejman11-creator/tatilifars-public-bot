@@ -7,7 +7,8 @@ const CITIES = [
 ];
 
 const KV_KEY = "fars_cities_status";
-const USERS_KEY = "fars_bot_users";
+const TG_USERS_KEY = "fars_bot_users";
+const BALE_USERS_KEY = "fars_bale_users";
 const DEFAULT_STATUS = "✅ بر اساس آخرین اطلاعات، مدارس این شهرستان دایر و بر روال عادی است.";
 
 function normalize(str) {
@@ -48,26 +49,36 @@ async function saveStatuses(env, data) {
   await env.BOT_KV.put(KV_KEY, JSON.stringify(data));
 }
 
-async function getUsers(env) {
+async function getUsers(env, key) {
   if (!env.BOT_KV) return [];
-  const raw = await env.BOT_KV.get(USERS_KEY);
+  const raw = await env.BOT_KV.get(key);
   return raw ? JSON.parse(raw) : [];
 }
 
-async function registerUser(env, chatId) {
+async function registerUser(env, key, chatId) {
   if (!env.BOT_KV) return;
-  const users = await getUsers(env);
+  const users = await getUsers(env, key);
   if (!users.includes(chatId)) {
     users.push(chatId);
-    await env.BOT_KV.put(USERS_KEY, JSON.stringify(users));
+    await env.BOT_KV.put(key, JSON.stringify(users));
   }
 }
 
-async function tg(env, method, body) {
-  return fetch(`https://api.telegram.org/bot${env.PUBLIC_BOT_TOKEN}/${method}`, {
+async function apiCall(platform, env, method, body) {
+  const baseUrl = platform === "bale"
+    ? `https://tapi.bale.ai/bot${env.BALE_BOT_TOKEN}`
+    : `https://api.telegram.org/bot${env.PUBLIC_BOT_TOKEN}`;
+
+  const payload = { ...body };
+  if (platform === "bale" && payload.parse_mode === "HTML" && payload.text) {
+    payload.text = payload.text.replace(/<\/?(b|code)>/g, "");
+    delete payload.parse_mode;
+  }
+
+  return fetch(`${baseUrl}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body)
+    body: JSON.stringify(payload)
   });
 }
 
@@ -82,7 +93,12 @@ export default {
       return new Response("Bot is running!");
     }
 
-    if (env.WEBHOOK_SECRET) {
+    const url = new URL(request.url);
+    const isBale = url.pathname === "/bale";
+    const platform = isBale ? "bale" : "telegram";
+    const usersKey = isBale ? BALE_USERS_KEY : TG_USERS_KEY;
+
+    if (!isBale && env.WEBHOOK_SECRET) {
       const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
       if (secret !== env.WEBHOOK_SECRET) {
         return new Response("Unauthorized", { status: 403 });
@@ -98,13 +114,13 @@ export default {
         chatId = cb.message.chat.id;
         const data = cb.data || "";
 
-        await registerUser(env, chatId);
+        await registerUser(env, usersKey, chatId);
 
         if (data.startsWith("city:")) {
           const city = data.slice(5);
           const statuses = await getStatuses(env);
-          await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
-          await tg(env, "sendMessage", {
+          await apiCall(platform, env, "answerCallbackQuery", { callback_query_id: cb.id });
+          await apiCall(platform, env, "sendMessage", {
             chat_id: chatId,
             text: formatCityMessage(city, statuses),
             parse_mode: "HTML"
@@ -119,16 +135,16 @@ export default {
       chatId = msg.chat.id;
       const userId = String(msg.from.id);
       const text = msg.text.trim();
-      const isAdmin = env.ADMIN_ID && userId === String(env.ADMIN_ID).trim();
+      const isAdmin = !isBale && env.ADMIN_ID && userId === String(env.ADMIN_ID).trim();
 
-      await registerUser(env, chatId);
+      await registerUser(env, usersKey, chatId);
 
       if (isAdmin) {
         if (text === "/admin") {
-          await tg(env, "sendMessage", {
+          await apiCall("telegram", env, "sendMessage", {
             chat_id: chatId,
             text:
-              "🛠 <b>دستورات مدیریت ربات:</b>\n\n" +
+              "🛠 <b>دستورات مدیریت ربات (تلگرام + بله):</b>\n\n" +
               "📢 ارسال اطلاعیه همگانی:\n<code>/send متن اطلاعیه شما</code>\n\n" +
               "👥 آمار کاربران ربات:\n<code>/users</code>\n\n" +
               "🏙 تغییر یک شهر:\n<code>/setcity شیراز مدارس فردا غیرحضوری است</code>\n\n" +
@@ -141,10 +157,15 @@ export default {
         }
 
         if (text === "/users") {
-          const users = await getUsers(env);
-          await tg(env, "sendMessage", {
+          const tgUsers = await getUsers(env, TG_USERS_KEY);
+          const baleUsers = await getUsers(env, BALE_USERS_KEY);
+          await apiCall("telegram", env, "sendMessage", {
             chat_id: chatId,
-            text: `👥 تعداد کل کاربران ثبت‌شده در ربات: <b>${users.length}</b> نفر`,
+            text:
+              `👥 <b>آمار کاربران ثبت‌شده:</b>\n\n` +
+              `🔹 تلگرام: <b>${tgUsers.length}</b> نفر\n` +
+              `🔹 بله: <b>${baleUsers.length}</b> نفر\n` +
+              `📊 مجموع: <b>${tgUsers.length + baleUsers.length}</b> نفر`,
             parse_mode: "HTML"
           });
           return new Response("OK");
@@ -153,7 +174,7 @@ export default {
         if (text === "/send" || text.startsWith("/send ")) {
           const notice = text.slice(5).trim();
           if (!notice) {
-            await tg(env, "sendMessage", {
+            await apiCall("telegram", env, "sendMessage", {
               chat_id: chatId,
               text: "❌ متن اطلاعیه رو بعد از دستور بنویس. مثال:\n<code>/send اطلاعیه فوری: مدارس فردا غیرحضوری است.</code>",
               parse_mode: "HTML"
@@ -161,23 +182,33 @@ export default {
             return new Response("OK");
           }
 
-          const users = await getUsers(env);
-          let sent = 0;
-          let failed = 0;
+          const tgUsers = await getUsers(env, TG_USERS_KEY);
+          const baleUsers = await getUsers(env, BALE_USERS_KEY);
+          let tgSent = 0, baleSent = 0;
 
-          for (const uid of users) {
-            const res = await tg(env, "sendMessage", {
+          for (const uid of tgUsers) {
+            const res = await apiCall("telegram", env, "sendMessage", {
               chat_id: uid,
               text: `📢 <b>اطلاعیه فوری:</b>\n\n${notice}\n\n🆔 @TatiliFars`,
               parse_mode: "HTML"
             });
-            if (res.ok) sent++;
-            else failed++;
+            if (res.ok) tgSent++;
           }
 
-          await tg(env, "sendMessage", {
+          if (env.BALE_BOT_TOKEN) {
+            for (const uid of baleUsers) {
+              const res = await apiCall("bale", env, "sendMessage", {
+                chat_id: uid,
+                text: `📢 <b>اطلاعیه فوری:</b>\n\n${notice}\n\n🆔 @TatiliFars`,
+                parse_mode: "HTML"
+              });
+              if (res.ok) baleSent++;
+            }
+          }
+
+          await apiCall("telegram", env, "sendMessage", {
             chat_id: chatId,
-            text: `✅ اطلاعیه ارسال شد.\n\n📬 موفق: <b>${sent}</b>\n❌ ناموفق (بلاک کرده): <b>${failed}</b>`,
+            text: `✅ اطلاعیه ارسال شد.\n\n📬 تلگرام: <b>${tgSent}</b>\n📬 بله: <b>${baleSent}</b>`,
             parse_mode: "HTML"
           });
           return new Response("OK");
@@ -186,7 +217,7 @@ export default {
         if (text === "/setall" || text.startsWith("/setall ")) {
           const statusText = text.slice(7).trim();
           if (!statusText) {
-            await tg(env, "sendMessage", {
+            await apiCall("telegram", env, "sendMessage", {
               chat_id: chatId,
               text: "❌ متن وضعیت رو بعد از دستور بنویس. مثال:\n<code>/setall مدارس کل استان تا ۳۰ آذر غیرحضوری است</code>",
               parse_mode: "HTML"
@@ -196,9 +227,9 @@ export default {
           const statuses = {};
           for (const c of CITIES) statuses[c] = statusText;
           await saveStatuses(env, statuses);
-          await tg(env, "sendMessage", {
+          await apiCall("telegram", env, "sendMessage", {
             chat_id: chatId,
-            text: `✅ وضعیت <b>هر ۳۷ شهرستان فارس</b> ثبت شد:\n\n${statusText}`,
+            text: `✅ وضعیت <b>هر ۳۷ شهرستان فارس</b> (در تلگرام و بله) ثبت شد:\n\n${statusText}`,
             parse_mode: "HTML"
           });
           return new Response("OK");
@@ -213,7 +244,7 @@ export default {
           });
 
           if (!matchedCity) {
-            await tg(env, "sendMessage", {
+            await apiCall("telegram", env, "sendMessage", {
               chat_id: chatId,
               text: "❌ اسم شهر درست نیست. مثال:\n<code>/setcity شیراز مدارس فردا غیرحضوری است</code>",
               parse_mode: "HTML"
@@ -224,7 +255,7 @@ export default {
           const normCity = normalize(matchedCity);
           const statusText = normRest.slice(normCity.length).trim();
           if (!statusText) {
-            await tg(env, "sendMessage", {
+            await apiCall("telegram", env, "sendMessage", {
               chat_id: chatId,
               text: "❌ متن وضعیت رو بعد از اسم شهر بنویس.",
               parse_mode: "HTML"
@@ -235,9 +266,9 @@ export default {
           const statuses = await getStatuses(env);
           statuses[matchedCity] = statusText;
           await saveStatuses(env, statuses);
-          await tg(env, "sendMessage", {
+          await apiCall("telegram", env, "sendMessage", {
             chat_id: chatId,
-            text: `✅ وضعیت <b>${matchedCity}</b> آپدیت شد:\n\n${statusText}`,
+            text: `✅ وضعیت <b>${matchedCity}</b> (در تلگرام و بله) آپدیت شد:\n\n${statusText}`,
             parse_mode: "HTML"
           });
           return new Response("OK");
@@ -247,7 +278,7 @@ export default {
           const cityInput = text.slice(11).trim();
           const matchedCity = findCity(cityInput);
           if (!matchedCity) {
-            await tg(env, "sendMessage", {
+            await apiCall("telegram", env, "sendMessage", {
               chat_id: chatId,
               text: "❌ اسم شهر پیدا نشد."
             });
@@ -256,7 +287,7 @@ export default {
           const statuses = await getStatuses(env);
           delete statuses[matchedCity];
           await saveStatuses(env, statuses);
-          await tg(env, "sendMessage", {
+          await apiCall("telegram", env, "sendMessage", {
             chat_id: chatId,
             text: `✅ وضعیت <b>${matchedCity}</b> به حالت عادی برگشت.`,
             parse_mode: "HTML"
@@ -266,7 +297,7 @@ export default {
 
         if (text === "/resetcities") {
           await saveStatuses(env, {});
-          await tg(env, "sendMessage", {
+          await apiCall("telegram", env, "sendMessage", {
             chat_id: chatId,
             text: "✅ وضعیت کل استان به حالت عادی برگشت."
           });
@@ -275,7 +306,7 @@ export default {
       }
 
       if (text === "/start") {
-        await tg(env, "sendMessage", {
+        await apiCall(platform, env, "sendMessage", {
           chat_id: chatId,
           text:
             "سلام! 👋\n" +
@@ -289,21 +320,21 @@ export default {
       const city = findCity(text);
       if (city) {
         const statuses = await getStatuses(env);
-        await tg(env, "sendMessage", {
+        await apiCall(platform, env, "sendMessage", {
           chat_id: chatId,
           text: formatCityMessage(city, statuses),
           parse_mode: "HTML"
         });
       } else {
-        await tg(env, "sendMessage", {
+        await apiCall(platform, env, "sendMessage", {
           chat_id: chatId,
           text: "❓ شهر مورد نظر پیدا نشد. لطفاً از لیست زیر انتخاب کن یا اسم دقیق شهرستان رو بفرست:",
           reply_markup: buildCitiesKeyboard()
         });
       }
     } catch (err) {
-      if (chatId && env.PUBLIC_BOT_TOKEN) {
-        await tg(env, "sendMessage", {
+      if (chatId) {
+        await apiCall(platform, env, "sendMessage", {
           chat_id: chatId,
           text: `⚠️ خطا در ربات:\n${err.message}`
         });
